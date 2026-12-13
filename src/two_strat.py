@@ -250,6 +250,8 @@ def add_results(day, picks, opts):
         r["Now" if not done else "Exit"] = cur
         r["Stock P&L %"] = round(sgn * (cur / r["Entry"] - 1) * 100, 2) if cur == cur and cur else np.nan
         r["Status"] = "Closed" if done else "Open"
+        r["Entry time"] = "10:00"
+        r["Exit time"] = "15:15" if done else "-"
         if r.get("opt_id"):
             q = px.get(r["opt_id"], {})
             oe, ox = q.get("entry", np.nan), q.get("exit") if done else q.get("last", np.nan)
@@ -278,7 +280,8 @@ def _table(df, side):
         st.info("No CE picks (no watchlist stock was above VWAP at 9:55)." if side == "CE" else
                 "No PE trades: NIFTY was not below its previous close at 9:55.")
         return
-    cols = [c for c in ("Symbol", "Strict", "Why", "Entry", "Now", "Exit", "Stock P&L %", "Status",
+    cols = [c for c in ("Symbol", "Strict", "Entry time", "Entry", "Now", "Exit time", "Exit", "Stock P&L %",
+                        "Status", "Why",
                         "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %") if c in x.columns]
     x = x[cols]
 
