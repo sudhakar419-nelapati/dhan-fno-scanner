@@ -1,0 +1,6 @@
+date,side,symbol,strict,entry,exit,stock_pnl,net_pnl,option,lot,opt_entry,opt_exit,opt_pnl,why
+2026-12-14,PE,CANBK,,131.86,130.58,0.97,0.86,CANBK-Dec2026-132-PE,6750,3.44,4.05,17.7,stock -3.04% vs Nifty -0.04% (RS -3.00)
+2026-12-14,PE,HEROMOTOCO,,5219.5,5227.0,-0.14,-0.25,HEROMOTOCO-Dec2026-5200-PE,150,113.25,98.25,-13.2,stock -5.14% vs Nifty -0.04% (RS -5.10)
+2026-12-14,PE,PNB,,145.31,144.09,0.84,0.73,PNB-Dec2026-145-PE,8000,3.95,4.31,9.1,stock -3.73% vs Nifty -0.04% (RS -3.69)
+2026-12-14,PE,SWIGGY,,205.22,203.9,0.64,0.53,SWIGGY-Dec2026-205-PE,1825,8.79,8.61,-2.0,stock -5.52% vs Nifty -0.04% (RS -5.48)
+2026-12-14,PE,UNIONBANK,,205.18,200.83,2.12,2.01,UNIONBANK-Dec2026-205-PE,4425,5.6,7.42,32.5,stock -3.82% vs Nifty -0.04% (RS -3.78)
