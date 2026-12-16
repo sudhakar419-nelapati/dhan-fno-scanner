@@ -420,9 +420,9 @@ def _table(df, side):
         st.info("No CE picks (no watchlist stock was above VWAP at 9:55)." if side == "CE" else
                 "No PE trades: NIFTY was not below its previous close at 9:55.")
         return
-    cols = [c for c in ("Symbol", "Tradable", "Lots/candle", "Premium jump %", "Strict", "Entry time", "Entry",
+    cols = [c for c in ("Symbol", "Tradable", "Option chart", "Lots/candle", "Premium jump %", "Strict", "Entry time", "Entry",
                         "Now", "Exit time", "Exit", "Stock P&L %", "Status", "Why",
-                        "ATM option", "Option chart", "lot", "Opt entry", "Opt now/exit", "Option P&L %",
+                        "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %",
                         "Opt peak %", "Opt trough %") if c in x.columns]
     x = x[cols]
 
