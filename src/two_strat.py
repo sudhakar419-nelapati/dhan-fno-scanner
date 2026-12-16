@@ -27,6 +27,7 @@ import requests
 import streamlit as st
 
 import dhan_api
+import paper_log
 from dhan_api import ROOT, now_ist
 
 API = "https://api.dhan.co/v2"
@@ -260,6 +261,42 @@ def add_results(day, picks, opts):
     return pd.DataFrame(rows)
 
 
+def _paper_log_tab(day, res, is_local):
+    """Running paper record. Local run: saved automatically. Cloud: upload log -> download updated log."""
+    closed = (res.Status == "Closed").all()
+    today = paper_log.normalise(res.assign(date=day)) if closed else None
+    if is_local:
+        log = paper_log.load()
+        if today is not None:
+            log = paper_log.merge(log, today)
+            paper_log.save(log)
+    else:
+        up = st.file_uploader("Upload your paper_log.csv (keep the downloaded file as your record)",
+                              type="csv", key="paper_log_upload")
+        log = pd.read_csv(up, dtype={"date": str}) if up is not None else paper_log.load()
+        if today is not None:
+            log = paper_log.merge(log, today)
+    if not closed:
+        st.caption("Today's trades are still open; they are added after the 3:10 candle closes (~3:15).")
+    elif today is not None:
+        st.caption(f"Today ({day}): {len(today)} closed trades included.")
+    sm = paper_log.summary(log) if len(log) else pd.DataFrame()
+    for r in sm.to_dict("records"):
+        st.write(f"**{r['side']}** · {r['sessions']} sessions, {r['trades']} trades · win {r['win_pct']:.0f}% · "
+                 f"avg net {r['avg_net']:+.2f}% (gross {r['avg_gross']:+.2f}%, backtest {r['backtest_gross']:+.2f}%) · "
+                 f"option avg {r['avg_option_pnl']:+.1f}% · stock/option same sign "
+                 f"{r['stock_option_same_sign_pct']:.0f}%")
+        st.caption(f"Status: {r['verdict']}")
+    if len(log):
+        st.dataframe(log.sort_values(["date", "side"], ascending=[False, True]), hide_index=True)
+        st.download_button("Download updated paper_log.csv", log.to_csv(index=False),
+                           file_name="paper_log.csv", mime="text/csv")
+    else:
+        st.caption("No paper trades logged yet.")
+    st.caption(f"Net = stock P&L minus {paper_log.COST_PCT}% costs. Verdict rules are fixed in src/paper_log.py "
+               "(first verdict after 40 sessions per side).")
+
+
 def save_history(day, res):
     try:
         HISTORY.parent.mkdir(parents=True, exist_ok=True)
@@ -334,7 +371,7 @@ def render(uni, is_local):
         st.caption(f"Option contracts not loaded ({e}); showing stock P&L only.")
         opts = None
     res = add_results(day, picks, opts)
-    tab_ce, tab_pe, tab_wl, tab_h = st.tabs(["CE · Uptrend dip", "PE · RS short", "Watchlist", "History"])
+    tab_ce, tab_pe, tab_wl, tab_h = st.tabs(["CE · Uptrend dip", "PE · RS short", "Watchlist", "Paper log"])
     with tab_ce:
         _table(res, "CE")
         st.caption("Strict = EMA50 >= 8% above EMA200 and 5-day drop >= 8% (backtest 62% win, +0.61%). "
@@ -346,18 +383,4 @@ def render(uni, is_local):
     with tab_wl:
         st.dataframe(wl.drop(columns=["eq_id"]), hide_index=True)
     with tab_h:
-        if is_local and (res.Status == "Closed").all():
-            save_history(day, res)
-        if HISTORY.exists():
-            h = pd.read_csv(HISTORY)
-            for side in ("CE", "PE"):
-                x = h[h.Side == side]
-                if len(x):
-                    st.write(f"**{side}:** {len(x)} trades on {x.date.nunique()} days · win "
-                             f"{(x['Stock P&L %'] > 0).mean() * 100:.0f}% · avg {x['Stock P&L %'].mean():+.2f}%")
-            st.dataframe(h.sort_values("date", ascending=False), hide_index=True)
-        else:
-            st.caption("History is kept on a local run (data/two_strat_history.csv). "
-                       "On the cloud, download today's table instead.")
-        st.download_button("Download today's paper trades", res.drop(columns=["eq_id", "opt_id"], errors="ignore")
-                           .to_csv(index=False), file_name=f"two_strat_{day}.csv", mime="text/csv")
+        _paper_log_tab(day, res, is_local)
