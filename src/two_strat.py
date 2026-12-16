@@ -193,7 +193,8 @@ def atm(opts, symbol, spot, kind, day):
     o = o[o.exp == o.exp.min()]
     r = o.iloc[(o.SEM_STRIKE_PRICE.astype(float) - spot).abs().argsort().iloc[0]]
     return {"opt_id": str(int(r.SEM_SMST_SECURITY_ID)), "ATM option": r.SEM_TRADING_SYMBOL,
-            "lot": int(r.SEM_LOT_UNITS) if pd.notna(r.SEM_LOT_UNITS) else None}
+            "lot": int(r.SEM_LOT_UNITS) if pd.notna(r.SEM_LOT_UNITS) else None,
+            "strike": float(r.SEM_STRIKE_PRICE)}
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -208,9 +209,55 @@ def live_prices(day, ids_segs, _slot):
         if c.empty:
             continue
         closed = c[c.index <= now_ist().replace(tzinfo=None) - pd.Timedelta("5min")]
+        held = closed[(closed.index >= t1000) & (closed.index <= t1510)]
         out[sid] = {"entry": float(c.loc[t1000, "open"]) if t1000 in c.index else np.nan,
                     "last": float(closed.close.iloc[-1]) if len(closed) else np.nan,
-                    "exit": float(c.loc[t1510, "close"]) if t1510 in c.index else np.nan}
+                    "exit": float(c.loc[t1510, "close"]) if t1510 in c.index else np.nan,
+                    "hi": float(held.high.max()) if len(held) else np.nan,
+                    "lo": float(held.low.min()) if len(held) else np.nan}
+    return out
+
+
+# Tradability rules, fixed 16 Dec 2026 before use (do not tune to results):
+MIN_LOTS_PER_CANDLE = 10      # average of the 9:45, 9:50, 9:55 candles
+CHECK_FROM = "9h30m"          # the 9:30-9:55 candles (6) must all have trades
+MAX_FLAT_CANDLES = 2          # candles with high == low (single prints) among those 6
+
+
+@st.cache_data(show_spinner=False)
+def option_check(day, opts_lots):
+    """Liquidity and 'already pumped' check for each ATM option, from its own 5-min candles
+    up to 9:55 (previous sessions for the previous close). One call per option per day."""
+    d0 = pd.Timestamp(day)
+    t930, t945, t955 = d0 + pd.Timedelta(CHECK_FROM), d0 + pd.Timedelta("9h45m"), d0 + pd.Timedelta("9h55m")
+    out = {}
+    for oid, lot, strike in opts_lots:
+        c = intraday(oid, "NSE_FNO", "OPTSTK", d0.date() - timedelta(days=7), d0.date())
+        time.sleep(PAUSE)
+        r = {"Tradable": "No: no candles", "Lots/candle": np.nan, "Premium jump %": np.nan}
+        if c.empty:
+            out[oid] = r
+            continue
+        prev = c[c.index < d0]
+        win = c[(c.index >= t930) & (c.index <= t955)]
+        last3 = c[(c.index >= t945) & (c.index <= t955)]
+        lots = float(last3.volume.sum() / 3 / lot) if lot else np.nan
+        missing = 6 - int((win.volume > 0).sum())
+        flat = int((win.high == win.low).sum())
+        if len(prev) and t955 in c.index:
+            r["Premium jump %"] = round((float(c.loc[t955, "close"]) / float(prev.close.iloc[-1]) - 1) * 100)
+        r["Lots/candle"] = round(lots, 1) if lots == lots else np.nan
+        why = []
+        if strike is not None and strike != int(strike):
+            why.append("half strike")
+        if not lots >= MIN_LOTS_PER_CANDLE:
+            why.append(f"{lots:.0f} lots/candle" if lots == lots else "no volume")
+        if missing > 0:
+            why.append(f"{missing} empty candles")
+        if flat > MAX_FLAT_CANDLES:
+            why.append(f"{flat} single-print candles")
+        r["Tradable"] = "Yes" if not why else "No: " + ", ".join(why)
+        out[oid] = r
     return out
 
 
@@ -243,6 +290,8 @@ def add_results(day, picks, opts):
     ids = tuple((r["eq_id"], "NSE_EQ", "EQUITY") for r in rows) + \
           tuple((r["opt_id"], "NSE_FNO", "OPTSTK") for r in rows if r.get("opt_id"))
     px = live_prices(day, ids, slot)
+    chk = option_check(day, tuple((r["opt_id"], r.get("lot") or 0, r.get("strike"))
+                                  for r in rows if r.get("opt_id")))
     for r in rows:
         s = px.get(r["eq_id"], {})
         done = s.get("exit") == s.get("exit")       # 3:10 candle exists -> trade closed
@@ -258,6 +307,10 @@ def add_results(day, picks, opts):
             oe, ox = q.get("entry", np.nan), q.get("exit") if done else q.get("last", np.nan)
             r["Opt entry"], r["Opt now/exit"] = oe, ox
             r["Option P&L %"] = round((ox / oe - 1) * 100, 1) if oe == oe and ox == ox and oe else np.nan
+            hi, lo = q.get("hi", np.nan), q.get("lo", np.nan)
+            r["Opt peak %"] = round((hi / oe - 1) * 100, 1) if oe == oe and hi == hi and oe else np.nan
+            r["Opt trough %"] = round((lo / oe - 1) * 100, 1) if oe == oe and lo == lo and oe else np.nan
+            r.update(chk.get(r["opt_id"], {}))
     return pd.DataFrame(rows)
 
 
@@ -285,7 +338,9 @@ def _paper_log_tab(day, res, is_local):
         st.write(f"**{r['side']}** · {r['sessions']} sessions, {r['trades']} trades · win {r['win_pct']:.0f}% · "
                  f"avg net {r['avg_net']:+.2f}% (gross {r['avg_gross']:+.2f}%, backtest {r['backtest_gross']:+.2f}%) · "
                  f"option avg {r['avg_option_pnl']:+.1f}% · stock/option same sign "
-                 f"{r['stock_option_same_sign_pct']:.0f}%")
+                 f"{r['stock_option_same_sign_pct']:.0f}%"
+                 + (f" · tradable-only option avg {r['avg_option_pnl_tradable']:+.1f}% ({r['tradable_trades']} trades)"
+                    if r.get("tradable_trades") else ""))
         st.caption(f"Status: {r['verdict']}")
     if len(log):
         st.dataframe(log.sort_values(["date", "side"], ascending=[False, True]), hide_index=True)
@@ -317,9 +372,10 @@ def _table(df, side):
         st.info("No CE picks (no watchlist stock was above VWAP at 9:55)." if side == "CE" else
                 "No PE trades: NIFTY was not below its previous close at 9:55.")
         return
-    cols = [c for c in ("Symbol", "Strict", "Entry time", "Entry", "Now", "Exit time", "Exit", "Stock P&L %",
-                        "Status", "Why",
-                        "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %") if c in x.columns]
+    cols = [c for c in ("Symbol", "Tradable", "Lots/candle", "Premium jump %", "Strict", "Entry time", "Entry",
+                        "Now", "Exit time", "Exit", "Stock P&L %", "Status", "Why",
+                        "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %",
+                        "Opt peak %", "Opt trough %") if c in x.columns]
     x = x[cols]
 
     def tint(v):
@@ -327,9 +383,12 @@ def _table(df, side):
             return "color: #0a7d32" if v > 0 else "color: #b42318" if v < 0 else ""
         return ""
     sty = x.style.format(precision=2, na_rep="-")
-    for c in ("Stock P&L %", "Option P&L %"):
+    for c in ("Stock P&L %", "Option P&L %", "Opt peak %", "Opt trough %"):
         if c in x.columns:
             sty = sty.map(tint, subset=[c])
+    if "Tradable" in x.columns:
+        sty = sty.map(lambda v: "color: #0a7d32; font-weight: 600" if v == "Yes" else
+                      "color: #b42318" if isinstance(v, str) and v.startswith("No") else "", subset=["Tradable"])
     st.dataframe(sty, hide_index=True)
     s = pd.to_numeric(x["Stock P&L %"], errors="coerce").dropna()
     a, b, c = st.columns(3)
@@ -338,6 +397,15 @@ def _table(df, side):
     if "Option P&L %" in x.columns:
         o = pd.to_numeric(x["Option P&L %"], errors="coerce").dropna()
         c.metric("Avg option P&L", f"{o.mean():+.1f}%" if len(o) else "-")
+    if "Tradable" in x.columns:
+        ok = x[x["Tradable"] == "Yes"]
+        st.caption(f"Tradable options: {len(ok)}/{len(x)}"
+                   + (f" · their avg option P&L {pd.to_numeric(ok['Option P&L %'], errors='coerce').mean():+.1f}%"
+                      if len(ok) else "")
+                   + f". Rule (fixed): >= {MIN_LOTS_PER_CANDLE} lots per candle 9:45-9:55, trades in every "
+                     f"9:30-9:55 candle, <= {MAX_FLAT_CANDLES} single-print candles, no half strike. "
+                     "Premium jump % = 9:55 premium vs previous close. Still check the bid-ask spread "
+                     "(<= 3%) in the option chain before buying.")
 
 
 def render(uni, is_local):

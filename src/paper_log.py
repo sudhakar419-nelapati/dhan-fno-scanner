@@ -27,7 +27,8 @@ LOG = ROOT / "data" / "paper_log.csv"
 
 COST_PCT = 0.11          # round trip on the stock: 0.05% charges + 0.03% slippage per side
 COLUMNS = ["date", "side", "symbol", "strict", "entry", "exit", "stock_pnl", "net_pnl",
-           "option", "lot", "opt_entry", "opt_exit", "opt_pnl", "why"]
+           "option", "lot", "opt_entry", "opt_exit", "opt_pnl", "opt_peak", "opt_trough",
+           "tradable", "lots_per_candle", "premium_jump", "why"]
 
 # ---- pre-registered decision rules (frozen 14 Dec 2026) ----
 BACKTEST = {"CE": 0.30, "PE": 0.21}   # backtest gross % per trade on the stock
@@ -71,6 +72,11 @@ def normalise(df, day=None, side=None):
         "opt_entry": _num(d["Opt entry"]) if "Opt entry" in d else np.nan,
         "opt_exit": _num(d["Opt now/exit"]) if "Opt now/exit" in d else np.nan,
         "opt_pnl": _num(d["Option P&L %"]) if "Option P&L %" in d else np.nan,
+        "opt_peak": _num(d["Opt peak %"]) if "Opt peak %" in d else np.nan,
+        "opt_trough": _num(d["Opt trough %"]) if "Opt trough %" in d else np.nan,
+        "tradable": d["Tradable"] if "Tradable" in d else "",
+        "lots_per_candle": _num(d["Lots/candle"]) if "Lots/candle" in d else np.nan,
+        "premium_jump": _num(d["Premium jump %"]) if "Premium jump %" in d else np.nan,
         "why": d.get("Why", ""),
     })
     out["net_pnl"] = (out.stock_pnl - COST_PCT).round(2)
@@ -85,7 +91,8 @@ def merge(log, new):
         key = ["date", "side", "symbol"]
         old = log[~log.set_index(key).index.isin(new.set_index(key).index)]
         out = pd.concat([old, new], ignore_index=True)
-    return out.sort_values(["date", "side", "symbol"]).reset_index(drop=True)[COLUMNS]
+    out = out.reindex(columns=COLUMNS)
+    return out.sort_values(["date", "side", "symbol"]).reset_index(drop=True)
 
 
 def load(path=LOG):
@@ -117,6 +124,7 @@ def side_stats(log, side):
     trimmed = daily.drop(daily.nlargest(3).index).mean() if n > 5 else np.nan
     months = daily.groupby(pd.to_datetime(daily.index).to_period("M")).mean()
     o = x.dropna(subset=["opt_pnl"])
+    t_ok = o[o.get("tradable", pd.Series(dtype=str)).astype(str) == "Yes"] if "tradable" in o else o.iloc[0:0]
     agree = ((o.stock_pnl > 0) == (o.opt_pnl > 0)).mean() * 100 if len(o) else np.nan
     s = {
         "side": side, "sessions": n, "trades": len(x),
@@ -130,6 +138,8 @@ def side_stats(log, side):
         "max_drawdown_pct": _max_drawdown(daily),
         "avg_option_pnl": o.opt_pnl.mean() if len(o) else np.nan,
         "stock_option_same_sign_pct": agree,
+        "tradable_trades": len(t_ok),
+        "avg_option_pnl_tradable": t_ok.opt_pnl.mean() if len(t_ok) else np.nan,
         "backtest_gross": BACKTEST[side],
     }
     s["verdict"] = verdict(s)
