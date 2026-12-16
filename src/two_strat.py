@@ -222,6 +222,9 @@ def live_prices(day, ids_segs, _slot):
 MIN_LOTS_PER_CANDLE = 10      # average of the 9:45, 9:50, 9:55 candles
 CHECK_FROM = "9h30m"          # the 9:30-9:55 candles (6) must all have trades
 MAX_FLAT_CANDLES = 2          # candles with high == low (single prints) among those 6
+# 16 Dec 2026 correction: the "no half strike" check was removed. For lower-priced stocks strikes
+# step by 2.5, so x.5 strikes are the normal ATM strikes (BANKINDIA 167.5, UNIONBANK 197.5 were
+# liquid but marked No). Thin strikes are still caught by the volume / empty / single-print checks.
 
 
 @st.cache_data(show_spinner=False)
@@ -248,8 +251,6 @@ def option_check(day, opts_lots):
             r["Premium jump %"] = round((float(c.loc[t955, "close"]) / float(prev.close.iloc[-1]) - 1) * 100)
         r["Lots/candle"] = round(lots, 1) if lots == lots else np.nan
         why = []
-        if strike is not None and strike != int(strike):
-            why.append("half strike")
         if not lots >= MIN_LOTS_PER_CANDLE:
             why.append(f"{lots:.0f} lots/candle" if lots == lots else "no volume")
         if missing > 0:
@@ -403,7 +404,7 @@ def _table(df, side):
                    + (f" · their avg option P&L {pd.to_numeric(ok['Option P&L %'], errors='coerce').mean():+.1f}%"
                       if len(ok) else "")
                    + f". Rule (fixed): >= {MIN_LOTS_PER_CANDLE} lots per candle 9:45-9:55, trades in every "
-                     f"9:30-9:55 candle, <= {MAX_FLAT_CANDLES} single-print candles, no half strike. "
+                     f"9:30-9:55 candle, <= {MAX_FLAT_CANDLES} single-print candles. "
                      "Premium jump % = 9:55 premium vs previous close. Still check the bid-ask spread "
                      "(<= 3%) in the option chain before buying.")
 
