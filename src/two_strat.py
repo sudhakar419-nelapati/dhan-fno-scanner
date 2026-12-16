@@ -194,7 +194,18 @@ def atm(opts, symbol, spot, kind, day):
     r = o.iloc[(o.SEM_STRIKE_PRICE.astype(float) - spot).abs().argsort().iloc[0]]
     return {"opt_id": str(int(r.SEM_SMST_SECURITY_ID)), "ATM option": r.SEM_TRADING_SYMBOL,
             "lot": int(r.SEM_LOT_UNITS) if pd.notna(r.SEM_LOT_UNITS) else None,
-            "strike": float(r.SEM_STRIKE_PRICE)}
+            "strike": float(r.SEM_STRIKE_PRICE),
+            "Option chart": tv_option_url(symbol, r.exp, kind, float(r.SEM_STRIKE_PRICE))}
+
+
+def tv_option_url(symbol, expiry, kind, strike):
+    """TradingView chart link for an NSE stock option, e.g. NSE:GAIL261229P190.
+    Opens in TradingView; with Dhan connected as the broker there, you can trade from the chart."""
+    try:
+        tv = f"NSE:{symbol}{pd.Timestamp(expiry):%y%m%d}{'P' if kind == 'PE' else 'C'}{strike:g}"
+        return "https://www.tradingview.com/chart/?symbol=" + requests.utils.quote(tv, safe="")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -214,7 +225,8 @@ def live_prices(day, ids_segs, _slot):
                     "last": float(closed.close.iloc[-1]) if len(closed) else np.nan,
                     "exit": float(c.loc[t1510, "close"]) if t1510 in c.index else np.nan,
                     "hi": float(held.high.max()) if len(held) else np.nan,
-                    "lo": float(held.low.min()) if len(held) else np.nan}
+                    "lo": float(held.low.min()) if len(held) else np.nan,
+                    "path": ";".join(f"{t:%H%M}:{v:g}" for t, v in held.close.round(2).items())}
     return out
 
 
@@ -301,6 +313,7 @@ def add_results(day, picks, opts):
         r["Now" if not done else "Exit"] = cur
         r["Stock P&L %"] = round(sgn * (cur / r["Entry"] - 1) * 100, 2) if cur == cur and cur else np.nan
         r["Status"] = "Closed" if done else "Open"
+        r["_stock_path"] = s.get("path", "")
         r["Entry time"] = "10:00"
         r["Exit time"] = "15:15" if done else "-"
         if r.get("opt_id"):
@@ -312,6 +325,7 @@ def add_results(day, picks, opts):
             r["Opt peak %"] = round((hi / oe - 1) * 100, 1) if oe == oe and hi == hi and oe else np.nan
             r["Opt trough %"] = round((lo / oe - 1) * 100, 1) if oe == oe and lo == lo and oe else np.nan
             r.update(chk.get(r["opt_id"], {}))
+            r["_opt_path"] = q.get("path", "")
     return pd.DataFrame(rows)
 
 
@@ -344,7 +358,8 @@ def _paper_log_tab(day, res, is_local):
                     if r.get("tradable_trades") else ""))
         st.caption(f"Status: {r['verdict']}")
     if len(log):
-        st.dataframe(log.sort_values(["date", "side"], ascending=[False, True]), hide_index=True)
+        show = log.drop(columns=[c for c in ("stock_path", "opt_path") if c in log.columns])
+        st.dataframe(show.sort_values(["date", "side"], ascending=[False, True]), hide_index=True)
         st.download_button("Download updated paper_log.csv", log.to_csv(index=False),
                            file_name="paper_log.csv", mime="text/csv")
     else:
@@ -367,6 +382,38 @@ def save_history(day, res):
 
 
 # ---------------------------------------------------------------- UI
+def _parse_path(txt):
+    """'1000:3.75;1005:3.7' -> Series indexed by HH:MM."""
+    if not isinstance(txt, str) or not txt:
+        return pd.Series(dtype=float)
+    pairs = [p.split(":") for p in txt.split(";") if ":" in p]
+    return pd.Series({f"{k[:2]}:{k[2:]}": float(v) for k, v in pairs})
+
+
+def _path_charts(x):
+    """5-min P&L path since 10:00 for every pick: stock (in trade direction) and option."""
+    stock, opt = {}, {}
+    for r in x.to_dict("records"):
+        sgn = 1 if r.get("Side") == "CE" else -1
+        sp = _parse_path(r.get("_stock_path"))
+        if len(sp) and r.get("Entry"):
+            stock[r["Symbol"]] = (sgn * (sp / r["Entry"] - 1) * 100).round(2)
+        op = _parse_path(r.get("_opt_path"))
+        oe = r.get("Opt entry")
+        if len(op) and oe == oe and oe:
+            opt[r["Symbol"]] = ((op / oe - 1) * 100).round(1)
+    if not stock and not opt:
+        return
+    with st.expander("5-min path since 10:00 (P&L %, every candle)"):
+        if stock:
+            st.caption("Stock P&L % in the trade direction")
+            st.line_chart(pd.DataFrame(stock).sort_index())
+        if opt:
+            st.caption("Option P&L %")
+            st.line_chart(pd.DataFrame(opt).sort_index())
+        st.caption("Saved in the paper log after 3:15 (stock_path / opt_path columns).")
+
+
 def _table(df, side):
     x = df[df.Side == side] if len(df) else df
     if x.empty:
@@ -375,7 +422,7 @@ def _table(df, side):
         return
     cols = [c for c in ("Symbol", "Tradable", "Lots/candle", "Premium jump %", "Strict", "Entry time", "Entry",
                         "Now", "Exit time", "Exit", "Stock P&L %", "Status", "Why",
-                        "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %",
+                        "ATM option", "Option chart", "lot", "Opt entry", "Opt now/exit", "Option P&L %",
                         "Opt peak %", "Opt trough %") if c in x.columns]
     x = x[cols]
 
@@ -390,7 +437,10 @@ def _table(df, side):
     if "Tradable" in x.columns:
         sty = sty.map(lambda v: "color: #0a7d32; font-weight: 600" if v == "Yes" else
                       "color: #b42318" if isinstance(v, str) and v.startswith("No") else "", subset=["Tradable"])
-    st.dataframe(sty, hide_index=True)
+    cfg = {"Option chart": st.column_config.LinkColumn("Option chart", display_text="Open chart")} \
+        if "Option chart" in x.columns else None
+    st.dataframe(sty, hide_index=True, column_config=cfg)
+    _path_charts(df[df.Side == side])
     s = pd.to_numeric(x["Stock P&L %"], errors="coerce").dropna()
     a, b, c = st.columns(3)
     a.metric("Avg stock P&L", f"{s.mean():+.2f}%" if len(s) else "-")
