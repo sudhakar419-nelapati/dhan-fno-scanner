@@ -166,6 +166,31 @@ def verdict(s):
     return f"Inconclusive ({n} sessions) - keep collecting to {MAX_SESSIONS}"
 
 
+AM_HIGH_GROUPS = [(-np.inf, 80, "below 80%"), (80, 90, "80-90%"), (90, np.inf, "90% and above")]  # fixed 17 Dec 2026
+
+
+def am_high_breakdown(log):
+    """Option/stock results by 'Entry vs AM high %' group (rows logged from 18 Dec 2026 on).
+    Observation only: groups were fixed before any data, nothing here filters trades."""
+    x = log.copy()
+    for c in ("stock_pnl", "net_pnl", "opt_pnl", "entry_vs_am_high"):
+        x[c] = _num(x[c]) if c in x else np.nan
+    x = x.dropna(subset=["entry_vs_am_high", "opt_pnl"])
+    rows = []
+    for side in ("CE", "PE", "All"):
+        y = x if side == "All" else x[x.side == side]
+        if y.empty:
+            continue
+        groups = [("No filter (all)", y)] + [(name, y[(y.entry_vs_am_high >= lo) & (y.entry_vs_am_high < hi)])
+                                             for lo, hi, name in AM_HIGH_GROUPS]
+        for name, g in groups:
+            rows.append({"side": side, "group": name, "trades": len(g), "days": g.date.nunique(),
+                         "avg_option_pnl": round(g.opt_pnl.mean(), 1) if len(g) else np.nan,
+                         "option_win_pct": round((g.opt_pnl > 0).mean() * 100) if len(g) else np.nan,
+                         "avg_stock_net": round(g.net_pnl.mean(), 2) if len(g) else np.nan})
+    return pd.DataFrame(rows)
+
+
 def summary(log):
     rows = [s for s in (side_stats(log, "CE"), side_stats(log, "PE")) if s]
     return pd.DataFrame(rows)

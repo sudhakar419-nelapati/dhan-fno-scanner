@@ -384,6 +384,14 @@ def _paper_log_tab(day, res, is_local):
                     if r.get("tradable_trades") else ""))
         st.caption(f"Status: {r['verdict']}")
     if len(log):
+        bd = paper_log.am_high_breakdown(log)
+        st.markdown("**Entry vs AM high % groups** (observation only, no filter; data from 18 Dec on)")
+        if len(bd):
+            st.dataframe(bd, hide_index=True)
+            st.caption("Groups fixed 17 Dec 2026: below 80%, 80-90%, 90% and above. Judge at 20 sessions; "
+                       "a few days per group means nothing.")
+        else:
+            st.caption("No trades with this column yet - it fills from the next session.")
         show = log.drop(columns=[c for c in ("stock_path", "opt_path") if c in log.columns])
         st.dataframe(show.sort_values(["date", "side"], ascending=[False, True]), hide_index=True)
         st.download_button("Download updated paper_log.csv", log.to_csv(index=False),
