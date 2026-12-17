@@ -249,12 +249,14 @@ def option_check(day, opts_lots):
     for oid, lot, strike in opts_lots:
         c = intraday(oid, "NSE_FNO", "OPTSTK", d0.date() - timedelta(days=7), d0.date())
         time.sleep(PAUSE)
-        r = {"Tradable": "No: no candles", "Lots/candle": np.nan, "Premium jump %": np.nan}
+        r = {"Tradable": "No: no candles", "Lots/candle": np.nan, "Premium jump %": np.nan, "_am_high": np.nan}
         if c.empty:
             out[oid] = r
             continue
         prev = c[c.index < d0]
         win = c[(c.index >= t930) & (c.index <= t955)]
+        morning = c[(c.index >= d0 + pd.Timedelta("9h15m")) & (c.index <= t955)]
+        r["_am_high"] = float(morning.high.max()) if len(morning) else np.nan
         last3 = c[(c.index >= t945) & (c.index <= t955)]
         lots = float(last3.volume.sum() / 3 / lot) if lot else np.nan
         missing = 6 - int((win.volume > 0).sum())
@@ -325,8 +327,26 @@ def add_results(day, picks, opts):
             r["Opt peak %"] = round((hi / oe - 1) * 100, 1) if oe == oe and hi == hi and oe else np.nan
             r["Opt trough %"] = round((lo / oe - 1) * 100, 1) if oe == oe and lo == lo and oe else np.nan
             r.update(chk.get(r["opt_id"], {}))
+            amh = r.pop("_am_high", np.nan)
+            # Logged for the 20-session check (added 17 Dec 2026); NOT used as a filter.
+            r["Entry vs AM high %"] = round(oe / amh * 100) if oe == oe and amh == amh and amh else np.nan
             r["_opt_path"] = q.get("path", "")
     return pd.DataFrame(rows)
+
+
+def _read_uploaded_log(up, day):
+    """Accept paper_log.csv, or a table export (Symbol, Stock P&L %, ...) which is merged into the saved log."""
+    import re
+    df = pd.read_csv(up, dtype={"date": str})
+    if {"date", "side", "symbol"}.issubset(df.columns):
+        return df
+    if "Symbol" in df.columns:
+        m = re.search(r"(\d{4}-\d{2}-\d{2})", up.name or "")
+        new = paper_log.normalise(df, day=m.group(1) if m else day)
+        st.info(f"{up.name} is a table export, not paper_log.csv: added its {len(new)} closed trades "
+                "to the saved log.")
+        return paper_log.merge(paper_log.load(), new)
+    raise ValueError("not a paper log or a table export")
 
 
 def _paper_log_tab(day, res, is_local):
@@ -341,7 +361,13 @@ def _paper_log_tab(day, res, is_local):
     else:
         up = st.file_uploader("Upload your paper_log.csv (keep the downloaded file as your record)",
                               type="csv", key="paper_log_upload")
-        log = pd.read_csv(up, dtype={"date": str}) if up is not None else paper_log.load()
+        log = paper_log.load()
+        if up is not None:
+            try:
+                log = _read_uploaded_log(up, day)
+            except Exception as e:  # noqa: BLE001
+                st.warning(f"Could not read {up.name}: {e}. Upload paper_log.csv (the file this tab "
+                           "lets you download). Showing the log saved in the app instead.")
         if today is not None:
             log = paper_log.merge(log, today)
     if not closed:
@@ -420,7 +446,7 @@ def _table(df, side):
         st.info("No CE picks (no watchlist stock was above VWAP at 9:55)." if side == "CE" else
                 "No PE trades: NIFTY was not below its previous close at 9:55.")
         return
-    cols = [c for c in ("Symbol", "Tradable", "Option chart", "Lots/candle", "Premium jump %", "Strict", "Entry time", "Entry",
+    cols = [c for c in ("Symbol", "Tradable", "Option chart", "Lots/candle", "Premium jump %", "Entry vs AM high %", "Strict", "Entry time", "Entry",
                         "Now", "Exit time", "Exit", "Stock P&L %", "Status", "Why",
                         "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %",
                         "Opt peak %", "Opt trough %") if c in x.columns]
@@ -455,7 +481,8 @@ def _table(df, side):
                       if len(ok) else "")
                    + f". Rule (fixed): >= {MIN_LOTS_PER_CANDLE} lots per candle 9:45-9:55, trades in every "
                      f"9:30-9:55 candle, <= {MAX_FLAT_CANDLES} single-print candles. "
-                     "Premium jump % = 9:55 premium vs previous close. Still check the bid-ask spread "
+                     "Premium jump % = 9:55 premium vs previous close. Entry vs AM high % = 10:00 option entry as % "
+                     "of its 9:15-9:55 high (logged only, not a filter). Still check the bid-ask spread "
                      "(<= 3%) in the option chain before buying.")
 
 

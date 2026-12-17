@@ -28,7 +28,7 @@ LOG = ROOT / "data" / "paper_log.csv"
 COST_PCT = 0.11          # round trip on the stock: 0.05% charges + 0.03% slippage per side
 COLUMNS = ["date", "side", "symbol", "strict", "entry", "exit", "stock_pnl", "net_pnl",
            "option", "lot", "opt_entry", "opt_exit", "opt_pnl", "opt_peak", "opt_trough",
-           "tradable", "lots_per_candle", "premium_jump", "why", "stock_path", "opt_path"]
+           "tradable", "lots_per_candle", "premium_jump", "entry_vs_am_high", "why", "stock_path", "opt_path"]
 
 # ---- pre-registered decision rules (frozen 14 Dec 2026) ----
 BACKTEST = {"CE": 0.30, "PE": 0.21}   # backtest gross % per trade on the stock
@@ -77,6 +77,7 @@ def normalise(df, day=None, side=None):
         "tradable": d["Tradable"] if "Tradable" in d else "",
         "lots_per_candle": _num(d["Lots/candle"]) if "Lots/candle" in d else np.nan,
         "premium_jump": _num(d["Premium jump %"]) if "Premium jump %" in d else np.nan,
+        "entry_vs_am_high": _num(d["Entry vs AM high %"]) if "Entry vs AM high %" in d else np.nan,
         "stock_path": d["_stock_path"] if "_stock_path" in d else "",
         "opt_path": d["_opt_path"] if "_opt_path" in d else "",
         "why": d.get("Why", ""),
