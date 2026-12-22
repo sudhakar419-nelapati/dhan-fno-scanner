@@ -281,12 +281,12 @@ def _rupee_cols(x):
         ox = pd.to_numeric(x["Opt now/exit"], errors="coerce")
         invested = lot * oe
         x["Invested (₹)"] = invested.round(0)
-        x["P&L (₹)"] = (invested + lot * ox - lot * oe).round(0)  # = lot x (now - entry)
+        x["P&L (₹)"] = (lot * (ox - oe)).round(0)   # current value - invested
         cols = [c for c in x.columns if c not in ("Invested (₹)", "P&L (₹)")]
         i = cols.index("Opt now/exit") + 1
         x = x[cols[:i] + ["Invested (₹)", "P&L (₹)"] + cols[i:]]
     # hide stock price columns and times on screen (Stock P&L % stays)
-    return x.drop(columns=[c for c in ("Entry time", "Exit time", "Entry", "Now", "Exit", "Invested (₹)")
+    return x.drop(columns=[c for c in ("Entry time", "Exit time", "Entry", "Now", "Exit")
                            if c in x.columns])
 
 
@@ -299,6 +299,8 @@ def _table(df, side):
     cols = [c for c in ("Symbol", "Strict", "Why", "Entry", "Now", "Exit", "Stock P&L %", "Status",
                         "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %") if c in x.columns]
     x = _rupee_cols(x[cols])
+    total_invested = pd.to_numeric(x["Invested (₹)"], errors="coerce").sum() if "Invested (₹)" in x.columns else None
+    x = x.drop(columns=["Invested (₹)"], errors="ignore")   # not shown, only used for the total
 
     def tint(v):
         if isinstance(v, (int, float)) and v == v:
@@ -316,7 +318,7 @@ def _table(df, side):
             sty = sty.map(tint, subset=[c])
     st.dataframe(sty, hide_index=True)
     s = pd.to_numeric(x["Stock P&L %"], errors="coerce").dropna()
-    a, b, c, d = st.columns(4)
+    a, b, c, d, e = st.columns(5)
     a.metric("Avg stock P&L", f"{s.mean():+.2f}%" if len(s) else "-")
     b.metric("Winners", f"{int((s > 0).sum())}/{len(s)}" if len(s) else "-")
     if "Option P&L %" in x.columns:
@@ -324,7 +326,9 @@ def _table(df, side):
         c.metric("Avg option P&L", f"{o.mean():+.1f}%" if len(o) else "-")
     if "P&L (₹)" in x.columns:
         r = pd.to_numeric(x["P&L (₹)"], errors="coerce").dropna()
-        d.metric("Total P&L (₹)", f"{r.sum():+,.0f}" if len(r) else "-")
+        e.metric("Total P&L (₹)", f"{r.sum():+,.0f}" if len(r) else "-")
+    if total_invested is not None:
+        d.metric("Total invested (₹)", f"{total_invested:,.0f}")
 
 
 def render(uni, is_local):
