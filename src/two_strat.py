@@ -27,6 +27,7 @@ import requests
 import streamlit as st
 
 import dhan_api
+import paper_log
 from dhan_api import ROOT, now_ist
 
 API = "https://api.dhan.co/v2"
@@ -192,7 +193,19 @@ def atm(opts, symbol, spot, kind, day):
     o = o[o.exp == o.exp.min()]
     r = o.iloc[(o.SEM_STRIKE_PRICE.astype(float) - spot).abs().argsort().iloc[0]]
     return {"opt_id": str(int(r.SEM_SMST_SECURITY_ID)), "ATM option": r.SEM_TRADING_SYMBOL,
-            "lot": int(r.SEM_LOT_UNITS) if pd.notna(r.SEM_LOT_UNITS) else None}
+            "lot": int(r.SEM_LOT_UNITS) if pd.notna(r.SEM_LOT_UNITS) else None,
+            "strike": float(r.SEM_STRIKE_PRICE),
+            "Option chart": tv_option_url(symbol, r.exp, kind, float(r.SEM_STRIKE_PRICE))}
+
+
+def tv_option_url(symbol, expiry, kind, strike):
+    """TradingView chart link for an NSE stock option, e.g. NSE:GAIL261229P190.
+    Opens in TradingView; with Dhan connected as the broker there, you can trade from the chart."""
+    try:
+        tv = f"NSE:{symbol}{pd.Timestamp(expiry):%y%m%d}{'P' if kind == 'PE' else 'C'}{strike:g}"
+        return "https://www.tradingview.com/chart/?symbol=" + requests.utils.quote(tv, safe="")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -207,9 +220,59 @@ def live_prices(day, ids_segs, _slot):
         if c.empty:
             continue
         closed = c[c.index <= now_ist().replace(tzinfo=None) - pd.Timedelta("5min")]
+        held = closed[(closed.index >= t1000) & (closed.index <= t1510)]
         out[sid] = {"entry": float(c.loc[t1000, "open"]) if t1000 in c.index else np.nan,
                     "last": float(closed.close.iloc[-1]) if len(closed) else np.nan,
-                    "exit": float(c.loc[t1510, "close"]) if t1510 in c.index else np.nan}
+                    "exit": float(c.loc[t1510, "close"]) if t1510 in c.index else np.nan,
+                    "hi": float(held.high.max()) if len(held) else np.nan,
+                    "lo": float(held.low.min()) if len(held) else np.nan,
+                    "path": ";".join(f"{t:%H%M}:{v:g}" for t, v in held.close.round(2).items())}
+    return out
+
+
+# Tradability rules, fixed 16 Dec 2026 before use (do not tune to results):
+MIN_LOTS_PER_CANDLE = 10      # average of the 9:45, 9:50, 9:55 candles
+CHECK_FROM = "9h30m"          # the 9:30-9:55 candles (6) must all have trades
+MAX_FLAT_CANDLES = 2          # candles with high == low (single prints) among those 6
+# 16 Dec 2026 correction: the "no half strike" check was removed. For lower-priced stocks strikes
+# step by 2.5, so x.5 strikes are the normal ATM strikes (BANKINDIA 167.5, UNIONBANK 197.5 were
+# liquid but marked No). Thin strikes are still caught by the volume / empty / single-print checks.
+
+
+@st.cache_data(show_spinner=False)
+def option_check(day, opts_lots):
+    """Liquidity and 'already pumped' check for each ATM option, from its own 5-min candles
+    up to 9:55 (previous sessions for the previous close). One call per option per day."""
+    d0 = pd.Timestamp(day)
+    t930, t945, t955 = d0 + pd.Timedelta(CHECK_FROM), d0 + pd.Timedelta("9h45m"), d0 + pd.Timedelta("9h55m")
+    out = {}
+    for oid, lot, strike in opts_lots:
+        c = intraday(oid, "NSE_FNO", "OPTSTK", d0.date() - timedelta(days=7), d0.date())
+        time.sleep(PAUSE)
+        r = {"Tradable": "No: no candles", "Lots/candle": np.nan, "Premium jump %": np.nan, "_am_high": np.nan}
+        if c.empty:
+            out[oid] = r
+            continue
+        prev = c[c.index < d0]
+        win = c[(c.index >= t930) & (c.index <= t955)]
+        morning = c[(c.index >= d0 + pd.Timedelta("9h15m")) & (c.index <= t955)]
+        r["_am_high"] = float(morning.high.max()) if len(morning) else np.nan
+        last3 = c[(c.index >= t945) & (c.index <= t955)]
+        lots = float(last3.volume.sum() / 3 / lot) if lot else np.nan
+        missing = 6 - int((win.volume > 0).sum())
+        flat = int((win.high == win.low).sum())
+        if len(prev) and t955 in c.index:
+            r["Premium jump %"] = round((float(c.loc[t955, "close"]) / float(prev.close.iloc[-1]) - 1) * 100)
+        r["Lots/candle"] = round(lots, 1) if lots == lots else np.nan
+        why = []
+        if not lots >= MIN_LOTS_PER_CANDLE:
+            why.append(f"{lots:.0f} lots/candle" if lots == lots else "no volume")
+        if missing > 0:
+            why.append(f"{missing} empty candles")
+        if flat > MAX_FLAT_CANDLES:
+            why.append(f"{flat} single-print candles")
+        r["Tradable"] = "Yes" if not why else "No: " + ", ".join(why)
+        out[oid] = r
     return out
 
 
@@ -242,6 +305,8 @@ def add_results(day, picks, opts):
     ids = tuple((r["eq_id"], "NSE_EQ", "EQUITY") for r in rows) + \
           tuple((r["opt_id"], "NSE_FNO", "OPTSTK") for r in rows if r.get("opt_id"))
     px = live_prices(day, ids, slot)
+    chk = option_check(day, tuple((r["opt_id"], r.get("lot") or 0, r.get("strike"))
+                                  for r in rows if r.get("opt_id")))
     for r in rows:
         s = px.get(r["eq_id"], {})
         done = s.get("exit") == s.get("exit")       # 3:10 candle exists -> trade closed
@@ -250,12 +315,91 @@ def add_results(day, picks, opts):
         r["Now" if not done else "Exit"] = cur
         r["Stock P&L %"] = round(sgn * (cur / r["Entry"] - 1) * 100, 2) if cur == cur and cur else np.nan
         r["Status"] = "Closed" if done else "Open"
+        r["_stock_path"] = s.get("path", "")
+        r["Entry time"] = "10:00"
+        r["Exit time"] = "15:15" if done else "-"
         if r.get("opt_id"):
             q = px.get(r["opt_id"], {})
             oe, ox = q.get("entry", np.nan), q.get("exit") if done else q.get("last", np.nan)
             r["Opt entry"], r["Opt now/exit"] = oe, ox
             r["Option P&L %"] = round((ox / oe - 1) * 100, 1) if oe == oe and ox == ox and oe else np.nan
+            hi, lo = q.get("hi", np.nan), q.get("lo", np.nan)
+            r["Opt peak %"] = round((hi / oe - 1) * 100, 1) if oe == oe and hi == hi and oe else np.nan
+            r["Opt trough %"] = round((lo / oe - 1) * 100, 1) if oe == oe and lo == lo and oe else np.nan
+            r.update(chk.get(r["opt_id"], {}))
+            amh = r.pop("_am_high", np.nan)
+            # Logged for the 20-session check (added 17 Dec 2026); NOT used as a filter.
+            r["Entry vs AM high %"] = round(oe / amh * 100) if oe == oe and amh == amh and amh else np.nan
+            r["_opt_path"] = q.get("path", "")
     return pd.DataFrame(rows)
+
+
+def _read_uploaded_log(up, day):
+    """Accept paper_log.csv, or a table export (Symbol, Stock P&L %, ...) which is merged into the saved log."""
+    import re
+    df = pd.read_csv(up, dtype={"date": str})
+    if {"date", "side", "symbol"}.issubset(df.columns):
+        return df
+    if "Symbol" in df.columns:
+        m = re.search(r"(\d{4}-\d{2}-\d{2})", up.name or "")
+        new = paper_log.normalise(df, day=m.group(1) if m else day)
+        st.info(f"{up.name} is a table export, not paper_log.csv: added its {len(new)} closed trades "
+                "to the saved log.")
+        return paper_log.merge(paper_log.load(), new)
+    raise ValueError("not a paper log or a table export")
+
+
+def _paper_log_tab(day, res, is_local):
+    """Running paper record. Local run: saved automatically. Cloud: upload log -> download updated log."""
+    closed = (res.Status == "Closed").all()
+    today = paper_log.normalise(res.assign(date=day)) if closed else None
+    if is_local:
+        log = paper_log.load()
+        if today is not None:
+            log = paper_log.merge(log, today)
+            paper_log.save(log)
+    else:
+        up = st.file_uploader("Upload your paper_log.csv (keep the downloaded file as your record)",
+                              type="csv", key="paper_log_upload")
+        log = paper_log.load()
+        if up is not None:
+            try:
+                log = _read_uploaded_log(up, day)
+            except Exception as e:  # noqa: BLE001
+                st.warning(f"Could not read {up.name}: {e}. Upload paper_log.csv (the file this tab "
+                           "lets you download). Showing the log saved in the app instead.")
+        if today is not None:
+            log = paper_log.merge(log, today)
+    if not closed:
+        st.caption("Today's trades are still open; they are added after the 3:10 candle closes (~3:15).")
+    elif today is not None:
+        st.caption(f"Today ({day}): {len(today)} closed trades included.")
+    sm = paper_log.summary(log) if len(log) else pd.DataFrame()
+    for r in sm.to_dict("records"):
+        st.write(f"**{r['side']}** · {r['sessions']} sessions, {r['trades']} trades · win {r['win_pct']:.0f}% · "
+                 f"avg net {r['avg_net']:+.2f}% (gross {r['avg_gross']:+.2f}%, backtest {r['backtest_gross']:+.2f}%) · "
+                 f"option avg {r['avg_option_pnl']:+.1f}% · stock/option same sign "
+                 f"{r['stock_option_same_sign_pct']:.0f}%"
+                 + (f" · tradable-only option avg {r['avg_option_pnl_tradable']:+.1f}% ({r['tradable_trades']} trades)"
+                    if r.get("tradable_trades") else ""))
+        st.caption(f"Status: {r['verdict']}")
+    if len(log):
+        bd = paper_log.am_high_breakdown(log)
+        st.markdown("**Entry vs AM high % groups** (observation only, no filter; data from 18 Dec on)")
+        if len(bd):
+            st.dataframe(bd, hide_index=True)
+            st.caption("Groups fixed 17 Dec 2026: below 80%, 80-90%, 90% and above. Judge at 20 sessions; "
+                       "a few days per group means nothing.")
+        else:
+            st.caption("No trades with this column yet - it fills from the next session.")
+        show = log.drop(columns=[c for c in ("stock_path", "opt_path") if c in log.columns])
+        st.dataframe(show.sort_values(["date", "side"], ascending=[False, True]), hide_index=True)
+        st.download_button("Download updated paper_log.csv", log.to_csv(index=False),
+                           file_name="paper_log.csv", mime="text/csv")
+    else:
+        st.caption("No paper trades logged yet.")
+    st.caption(f"Net = stock P&L minus {paper_log.COST_PCT}% costs. Verdict rules are fixed in src/paper_log.py "
+               "(first verdict after 40 sessions per side).")
 
 
 def save_history(day, res):
@@ -272,22 +416,52 @@ def save_history(day, res):
 
 
 # ---------------------------------------------------------------- UI
+def _parse_path(txt):
+    """'1000:3.75;1005:3.7' -> Series indexed by HH:MM."""
+    if not isinstance(txt, str) or not txt:
+        return pd.Series(dtype=float)
+    pairs = [p.split(":") for p in txt.split(";") if ":" in p]
+    return pd.Series({f"{k[:2]}:{k[2:]}": float(v) for k, v in pairs})
+
+
+def _path_charts(x):
+    """5-min P&L path since 10:00 for every pick: stock (in trade direction) and option."""
+    stock, opt = {}, {}
+    for r in x.to_dict("records"):
+        sgn = 1 if r.get("Side") == "CE" else -1
+        sp = _parse_path(r.get("_stock_path"))
+        if len(sp) and r.get("Entry"):
+            stock[r["Symbol"]] = (sgn * (sp / r["Entry"] - 1) * 100).round(2)
+        op = _parse_path(r.get("_opt_path"))
+        oe = r.get("Opt entry")
+        if len(op) and oe == oe and oe:
+            opt[r["Symbol"]] = ((op / oe - 1) * 100).round(1)
+    if not stock and not opt:
+        return
+    with st.expander("5-min path since 10:00 (P&L %, every candle)"):
+        if stock:
+            st.caption("Stock P&L % in the trade direction")
+            st.line_chart(pd.DataFrame(stock).sort_index())
+        if opt:
+            st.caption("Option P&L %")
+            st.line_chart(pd.DataFrame(opt).sort_index())
+        st.caption("Saved in the paper log after 3:15 (stock_path / opt_path columns).")
+
+
 def _rupee_cols(x):
-    """Display only: hide entry/exit time, add Invested and P&L in rupees."""
+    """Display only. Adds Invested (lot x option entry) and P&L in rupees (lot x (now - entry)).
+    Does not change the data used for the paper log."""
     x = x.copy()
     if {"lot", "Opt entry", "Opt now/exit"} <= set(x.columns):
         lot = pd.to_numeric(x["lot"], errors="coerce")
         oe = pd.to_numeric(x["Opt entry"], errors="coerce")
         ox = pd.to_numeric(x["Opt now/exit"], errors="coerce")
-        invested = lot * oe
-        x["Invested (₹)"] = invested.round(0)
-        x["P&L (₹)"] = (lot * (ox - oe)).round(0)   # current value - invested
+        x["Invested (₹)"] = (lot * oe).round(0)
+        x["P&L (₹)"] = (lot * (ox - oe)).round(0)      # current value - invested
         cols = [c for c in x.columns if c not in ("Invested (₹)", "P&L (₹)")]
         i = cols.index("Opt now/exit") + 1
         x = x[cols[:i] + ["Invested (₹)", "P&L (₹)"] + cols[i:]]
-    # hide stock price columns and times on screen (Stock P&L % stays)
-    return x.drop(columns=[c for c in ("Entry time", "Exit time", "Entry", "Now", "Exit")
-                           if c in x.columns])
+    return x
 
 
 def _table(df, side):
@@ -296,27 +470,36 @@ def _table(df, side):
         st.info("No CE picks (no watchlist stock was above VWAP at 9:55)." if side == "CE" else
                 "No PE trades: NIFTY was not below its previous close at 9:55.")
         return
-    cols = [c for c in ("Symbol", "Strict", "Why", "Entry", "Now", "Exit", "Stock P&L %", "Status",
-                        "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %") if c in x.columns]
+    cols = [c for c in ("Symbol", "Tradable", "Option chart", "Lots/candle", "Premium jump %", "Entry vs AM high %", "Strict", "Entry time", "Entry",
+                        "Now", "Exit time", "Exit", "Stock P&L %", "Status", "Why",
+                        "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %",
+                        "Opt peak %", "Opt trough %") if c in x.columns]
     x = _rupee_cols(x[cols])
-    total_invested = pd.to_numeric(x["Invested (₹)"], errors="coerce").sum() if "Invested (₹)" in x.columns else None
-    x = x.drop(columns=["Invested (₹)"], errors="ignore")   # not shown, only used for the total
+    total_invested = (pd.to_numeric(x["Invested (₹)"], errors="coerce").sum()
+                      if "Invested (₹)" in x.columns else None)
+    # screen only: hide stock prices, times and Invested (kept in the log / used for the total)
+    x = x.drop(columns=[c for c in ("Entry time", "Exit time", "Entry", "Now", "Exit", "Invested (₹)")
+                        if c in x.columns])
 
     def tint(v):
         if isinstance(v, (int, float)) and v == v:
             return "color: #0a7d32" if v > 0 else "color: #b42318" if v < 0 else ""
         return ""
-    rupee = [c for c in ("P&L (₹)",) if c in x.columns]
-    dec = [c for c in x.select_dtypes("number").columns if c not in rupee and c != "lot"]
-    sty = x.style.format("{:,.2f}", na_rep="-", subset=dec) if dec else x.style
+    sty = x.style.format(precision=2, na_rep="-")
+    if "P&L (₹)" in x.columns:
+        sty = sty.format("{:+,.0f}", na_rep="-", subset=["P&L (₹)"])   # +54,963 / -1,309
     if "lot" in x.columns:
         sty = sty.format("{:,.0f}", na_rep="-", subset=["lot"])
-    if rupee:
-        sty = sty.format("{:+,.0f}", na_rep="-", subset=rupee)   # +54,963 / -8,333
-    for c in ("Stock P&L %", "Option P&L %", "P&L (₹)"):
+    for c in ("Stock P&L %", "Option P&L %", "Opt peak %", "Opt trough %", "P&L (₹)"):
         if c in x.columns:
             sty = sty.map(tint, subset=[c])
-    st.dataframe(sty, hide_index=True)
+    if "Tradable" in x.columns:
+        sty = sty.map(lambda v: "color: #0a7d32; font-weight: 600" if v == "Yes" else
+                      "color: #b42318" if isinstance(v, str) and v.startswith("No") else "", subset=["Tradable"])
+    cfg = {"Option chart": st.column_config.LinkColumn("Option chart", display_text="Open chart")} \
+        if "Option chart" in x.columns else None
+    st.dataframe(sty, hide_index=True, column_config=cfg)
+    _path_charts(df[df.Side == side])
     s = pd.to_numeric(x["Stock P&L %"], errors="coerce").dropna()
     a, b, c, d, e = st.columns(5)
     a.metric("Avg stock P&L", f"{s.mean():+.2f}%" if len(s) else "-")
@@ -324,11 +507,21 @@ def _table(df, side):
     if "Option P&L %" in x.columns:
         o = pd.to_numeric(x["Option P&L %"], errors="coerce").dropna()
         c.metric("Avg option P&L", f"{o.mean():+.1f}%" if len(o) else "-")
+    if total_invested is not None:
+        d.metric("Total invested (₹)", f"{total_invested:,.0f}")
     if "P&L (₹)" in x.columns:
         r = pd.to_numeric(x["P&L (₹)"], errors="coerce").dropna()
         e.metric("Total P&L (₹)", f"{r.sum():+,.0f}" if len(r) else "-")
-    if total_invested is not None:
-        d.metric("Total invested (₹)", f"{total_invested:,.0f}")
+    if "Tradable" in x.columns:
+        ok = x[x["Tradable"] == "Yes"]
+        st.caption(f"Tradable options: {len(ok)}/{len(x)}"
+                   + (f" · their avg option P&L {pd.to_numeric(ok['Option P&L %'], errors='coerce').mean():+.1f}%"
+                      if len(ok) else "")
+                   + f". Rule (fixed): >= {MIN_LOTS_PER_CANDLE} lots per candle 9:45-9:55, trades in every "
+                     f"9:30-9:55 candle, <= {MAX_FLAT_CANDLES} single-print candles. "
+                     "Premium jump % = 9:55 premium vs previous close. Entry vs AM high % = 10:00 option entry as % "
+                     "of its 9:15-9:55 high (logged only, not a filter). Still check the bid-ask spread "
+                     "(<= 3%) in the option chain before buying.")
 
 
 def render(uni, is_local):
@@ -362,7 +555,7 @@ def render(uni, is_local):
         st.caption(f"Option contracts not loaded ({e}); showing stock P&L only.")
         opts = None
     res = add_results(day, picks, opts)
-    tab_ce, tab_pe, tab_wl, tab_h = st.tabs(["CE · Uptrend dip", "PE · RS short", "Watchlist", "History"])
+    tab_ce, tab_pe, tab_wl, tab_h = st.tabs(["CE · Uptrend dip", "PE · RS short", "Watchlist", "Paper log"])
     with tab_ce:
         _table(res, "CE")
         st.caption("Strict = EMA50 >= 8% above EMA200 and 5-day drop >= 8% (backtest 62% win, +0.61%). "
@@ -374,18 +567,4 @@ def render(uni, is_local):
     with tab_wl:
         st.dataframe(wl.drop(columns=["eq_id"]), hide_index=True)
     with tab_h:
-        if is_local and (res.Status == "Closed").all():
-            save_history(day, res)
-        if HISTORY.exists():
-            h = pd.read_csv(HISTORY)
-            for side in ("CE", "PE"):
-                x = h[h.Side == side]
-                if len(x):
-                    st.write(f"**{side}:** {len(x)} trades on {x.date.nunique()} days · win "
-                             f"{(x['Stock P&L %'] > 0).mean() * 100:.0f}% · avg {x['Stock P&L %'].mean():+.2f}%")
-            st.dataframe(h.sort_values("date", ascending=False), hide_index=True)
-        else:
-            st.caption("History is kept on a local run (data/two_strat_history.csv). "
-                       "On the cloud, download today's table instead.")
-        st.download_button("Download today's paper trades", res.drop(columns=["eq_id", "opt_id"], errors="ignore")
-                           .to_csv(index=False), file_name=f"two_strat_{day}.csv", mime="text/csv")
+        _paper_log_tab(day, res, is_local)
