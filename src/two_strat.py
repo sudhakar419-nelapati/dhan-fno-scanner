@@ -392,7 +392,21 @@ def _paper_log_tab(day, res, is_local):
                        "a few days per group means nothing.")
         else:
             st.caption("No trades with this column yet - it fills from the next session.")
-        show = log.drop(columns=[c for c in ("stock_path", "opt_path") if c in log.columns])
+        show = log.drop(columns=[c for c in ("stock_path", "opt_path") if c in log.columns]).copy()
+        if {"side", "lot", "entry", "exit"} <= set(show.columns):
+            sg = show["side"].map({"CE": 1, "PE": -1})
+            lt = pd.to_numeric(show["lot"], errors="coerce")
+            en = pd.to_numeric(show["entry"], errors="coerce")
+            ex = pd.to_numeric(show["exit"], errors="coerce")
+            show["futures_pnl_rs"] = (sg * lt * (ex - en) - lt * en * paper_log.COST_PCT / 100).round(0)
+            if {"opt_entry", "opt_exit"} <= set(show.columns):
+                show["option_pnl_rs"] = (lt * (pd.to_numeric(show["opt_exit"], errors="coerce")
+                                               - pd.to_numeric(show["opt_entry"], errors="coerce"))).round(0)
+                st.markdown("**Rupee view, 1 lot per trade** (display only; futures-equivalent = same stock entry/exit "
+                            "less costs)")
+                by = show.groupby("date")[["futures_pnl_rs", "option_pnl_rs"]].sum().sort_index(ascending=False)
+                by.loc["TOTAL"] = by.sum()
+                st.dataframe(by.style.format("{:+,.0f}", na_rep="-"))
         st.dataframe(show.sort_values(["date", "side"], ascending=[False, True]), hide_index=True)
         st.download_button("Download updated paper_log.csv", log.to_csv(index=False),
                            file_name="paper_log.csv", mime="text/csv")
@@ -448,7 +462,7 @@ def _path_charts(x):
         st.caption("Saved in the paper log after 3:15 (stock_path / opt_path columns).")
 
 
-def _rupee_cols(x):
+def _rupee_cols(x, side="PE"):
     """Display only. Adds Invested (lot x option entry) and P&L in rupees (lot x (now - entry)).
     Does not change the data used for the paper log."""
     x = x.copy()
@@ -461,6 +475,20 @@ def _rupee_cols(x):
         cols = [c for c in x.columns if c not in ("Invested (₹)", "P&L (₹)")]
         i = cols.index("Opt now/exit") + 1
         x = x[cols[:i] + ["Invested (₹)", "P&L (₹)"] + cols[i:]]
+    if {"lot", "Entry"} <= set(x.columns) and ({"Now", "Exit"} & set(x.columns)):
+        # Futures-equivalent P&L (display only): 1 lot, same entry/exit as the stock, less paper-log costs.
+        lot = pd.to_numeric(x["lot"], errors="coerce")
+        ent = pd.to_numeric(x["Entry"], errors="coerce")
+        cur = pd.Series(np.nan, index=x.index)
+        for c in ("Now", "Exit"):
+            if c in x.columns:
+                cur = cur.fillna(pd.to_numeric(x[c], errors="coerce"))
+        sgn = 1 if side == "CE" else -1
+        x["Futures P&L (₹)"] = (sgn * lot * (cur - ent) - lot * ent * paper_log.COST_PCT / 100).round(0)
+        if "P&L (₹)" in x.columns:
+            cols = [c for c in x.columns if c != "Futures P&L (₹)"]
+            i = cols.index("P&L (₹)") + 1
+            x = x[cols[:i] + ["Futures P&L (₹)"] + cols[i:]]
     return x
 
 
@@ -474,7 +502,7 @@ def _table(df, side):
                         "Now", "Exit time", "Exit", "Stock P&L %", "Status", "Why",
                         "ATM option", "lot", "Opt entry", "Opt now/exit", "Option P&L %",
                         "Opt peak %", "Opt trough %") if c in x.columns]
-    x = _rupee_cols(x[cols])
+    x = _rupee_cols(x[cols], side)
     total_invested = (pd.to_numeric(x["Invested (₹)"], errors="coerce").sum()
                       if "Invested (₹)" in x.columns else None)
     # screen only: hide stock prices, times and Invested (kept in the log / used for the total)
@@ -486,11 +514,12 @@ def _table(df, side):
             return "color: #0a7d32" if v > 0 else "color: #b42318" if v < 0 else ""
         return ""
     sty = x.style.format(precision=2, na_rep="-")
-    if "P&L (₹)" in x.columns:
-        sty = sty.format("{:+,.0f}", na_rep="-", subset=["P&L (₹)"])   # +54,963 / -1,309
+    money = [c for c in ("P&L (₹)", "Futures P&L (₹)") if c in x.columns]
+    if money:
+        sty = sty.format("{:+,.0f}", na_rep="-", subset=money)   # +54,963 / -1,309
     if "lot" in x.columns:
         sty = sty.format("{:,.0f}", na_rep="-", subset=["lot"])
-    for c in ("Stock P&L %", "Option P&L %", "Opt peak %", "Opt trough %", "P&L (₹)"):
+    for c in ("Stock P&L %", "Option P&L %", "Opt peak %", "Opt trough %", "P&L (₹)", "Futures P&L (₹)"):
         if c in x.columns:
             sty = sty.map(tint, subset=[c])
     if "Tradable" in x.columns:
@@ -501,7 +530,7 @@ def _table(df, side):
     st.dataframe(sty, hide_index=True, column_config=cfg)
     _path_charts(df[df.Side == side])
     s = pd.to_numeric(x["Stock P&L %"], errors="coerce").dropna()
-    a, b, c, d, e = st.columns(5)
+    a, b, c, d, e, f = st.columns(6)
     a.metric("Avg stock P&L", f"{s.mean():+.2f}%" if len(s) else "-")
     b.metric("Winners", f"{int((s > 0).sum())}/{len(s)}" if len(s) else "-")
     if "Option P&L %" in x.columns:
@@ -512,6 +541,9 @@ def _table(df, side):
     if "P&L (₹)" in x.columns:
         r = pd.to_numeric(x["P&L (₹)"], errors="coerce").dropna()
         e.metric("Total P&L (₹)", f"{r.sum():+,.0f}" if len(r) else "-")
+    if "Futures P&L (₹)" in x.columns:
+        fr = pd.to_numeric(x["Futures P&L (₹)"], errors="coerce").dropna()
+        f.metric("Futures-equiv. (₹)", f"{fr.sum():+,.0f}" if len(fr) else "-")
     if "Tradable" in x.columns:
         ok = x[x["Tradable"] == "Yes"]
         st.caption(f"Tradable options: {len(ok)}/{len(x)}"
