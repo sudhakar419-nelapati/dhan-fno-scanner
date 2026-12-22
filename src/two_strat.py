@@ -274,7 +274,7 @@ def save_history(day, res):
 # ---------------------------------------------------------------- UI
 def _rupee_cols(x):
     """Display only: hide entry/exit time, add Invested and P&L in rupees."""
-    x = x.drop(columns=[c for c in ("Entry time", "Exit time") if c in x.columns]).copy()
+    x = x.copy()
     if {"lot", "Opt entry", "Opt now/exit"} <= set(x.columns):
         lot = pd.to_numeric(x["lot"], errors="coerce")
         oe = pd.to_numeric(x["Opt entry"], errors="coerce")
@@ -285,7 +285,9 @@ def _rupee_cols(x):
         cols = [c for c in x.columns if c not in ("Invested (₹)", "P&L (₹)")]
         i = cols.index("Opt now/exit") + 1
         x = x[cols[:i] + ["Invested (₹)", "P&L (₹)"] + cols[i:]]
-    return x
+    # hide stock price columns and times on screen (Stock P&L % stays)
+    return x.drop(columns=[c for c in ("Entry time", "Exit time", "Entry", "Now", "Exit", "Invested (₹)")
+                           if c in x.columns])
 
 
 def _table(df, side):
@@ -302,8 +304,13 @@ def _table(df, side):
         if isinstance(v, (int, float)) and v == v:
             return "color: #0a7d32" if v > 0 else "color: #b42318" if v < 0 else ""
         return ""
-    sty = x.style.format(precision=2, na_rep="-")
-    sty = sty.format({"Invested (₹)": "{:,.0f}", "P&L (₹)": "{:+,.0f}"}, na_rep="-")
+    rupee = [c for c in ("P&L (₹)",) if c in x.columns]
+    dec = [c for c in x.select_dtypes("number").columns if c not in rupee and c != "lot"]
+    sty = x.style.format("{:,.2f}", na_rep="-", subset=dec) if dec else x.style
+    if "lot" in x.columns:
+        sty = sty.format("{:,.0f}", na_rep="-", subset=["lot"])
+    if rupee:
+        sty = sty.format("{:+,.0f}", na_rep="-", subset=rupee)   # +54,963 / -8,333
     for c in ("Stock P&L %", "Option P&L %", "P&L (₹)"):
         if c in x.columns:
             sty = sty.map(tint, subset=[c])
